@@ -5,7 +5,7 @@
 steps:
   - id: valystrum-security-scan
     # bash, git, curl and openssl; the script fetches jq (pinned and checked) because this image has none.
-    name: buildpack-deps:trixie-scm@sha256:494c8cd78eee342bcab52bf7d31d77755aaa770f5d8e668685def8f7b8d34d77
+    name: buildpack-deps:trixie-scm@sha256:23479f0336f9f8dca3bc45bb0d5ad61c47993892cc31248455e08f43117fb682
     env:
       # Replace acme with your organisation's slug in Valystrum.
       - VALYSTRUM_SCAN_URL=https://app.valystrum.io/api/v1/acme/pipeline/scan
@@ -13,7 +13,8 @@ steps:
       - VALYSTRUM_DEFAULT_BRANCH=main
       - VALYSTRUM_SEND_FILES=true
       - VALYSTRUM_FAIL_ON_FINDINGS=true
-      - VALYSTRUM_FAIL_ON_ERROR=false
+      # A scan that could not run or finish fails the build; false lets it pass, and a change nobody checked goes through.
+      - VALYSTRUM_FAIL_ON_ERROR=true
     secretEnv:
       - VALYSTRUM_SECRET
     # Cloud Build's substitutions reach the script as variables (options.automapSubstitutions below). A pull request
@@ -25,6 +26,9 @@ steps:
       export VALYSTRUM_BASE="${_BASE_BRANCH:-}"
       export VALYSTRUM_COMMIT="${COMMIT_SHA:-}"
       export VALYSTRUM_PR_NUMBER="${_PR_NUMBER:-}"
+      # A pull request from a fork: its branch is sent under the fork's name, so it never counts as this repository's own.
+      HEAD_REPO="$(printf '%s' "${_HEAD_REPO_URL:-}" | sed -E 's#^[a-z]+://[^/]+/##; s#\.git$##')"
+      if [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" != "${REPO_FULL_NAME:-}" ]; then export VALYSTRUM_HEAD_REPO="$HEAD_REPO"; fi
       # Cloud Build numbers no builds, so no run number is sent and the commit's time orders a branch's scans. (The
       # step's start time would not do: builds run side by side, so an older commit's slower build would count as newer.)
       exec bash .valystrum/valystrum-scan.sh

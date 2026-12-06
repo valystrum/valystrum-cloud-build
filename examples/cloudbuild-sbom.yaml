@@ -4,12 +4,12 @@
 steps:
   # The CycloneDX generator reads the INSTALLED dependency tree, not the lockfile alone.
   - id: install
-    name: node:26.12.1-trixie@sha256:b5f0e27e7423ea242b37af44c8c856e28f7e37d4fac23cb430cb618874ff8517
+    name: node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
     entrypoint: npm
     args: ["ci", "--ignore-scripts", "--no-audit", "--no-fund"]
 
   - id: valystrum-sbom
-    name: node:26.12.1-trixie@sha256:b5f0e27e7423ea242b37af44c8c856e28f7e37d4fac23cb430cb618874ff8517
+    name: node:26.14.0-trixie@sha256:7cac8c49096be811e6fd4b965ace0998580f863837b09ad882cc236c461ac48a
     env:
       # Replace acme with your organisation's slug in Valystrum.
       - VALYSTRUM_INGEST_URL=https://app.valystrum.io/api/v1/acme/sbom/ingest
@@ -18,11 +18,14 @@ steps:
       # This build uploads the whole repository: what it no longer lists is removed in Valystrum. Default branch only;
       # set it to false if other builds upload parts of the same source.
       - VALYSTRUM_COMPLETE=true
+      # Valystrum removes components only for a build of the default branch.
+      - VALYSTRUM_DEFAULT_BRANCH=main
     secretEnv:
       - VALYSTRUM_SECRET
     script: |
       #!/usr/bin/env bash
       export VALYSTRUM_SOURCE="${VALYSTRUM_SOURCE:-${REPO_FULL_NAME:-}}"
+      export VALYSTRUM_BRANCH="${VALYSTRUM_BRANCH:-${BRANCH_NAME:-}}"
       exec bash .valystrum/valystrum-sbom.sh
 
 availableSecrets:

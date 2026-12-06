@@ -20,13 +20,25 @@
 #                          npm python go maven
 #   VALYSTRUM_ASSET        the name or hostname of the Valystrum asset these components belong to
 #   VALYSTRUM_COMPLETE     false (default). true when this SBOM is the whole of the source: the source's components it
-#                          no longer lists are removed in Valystrum and their findings resolve
-#   VALYSTRUM_ANNOTATIONS  plain (default), or azure for Azure Pipelines log issues, variables and a build summary
+#                          no longer lists are removed in Valystrum and their findings resolve. Valystrum honours it
+#                          only for a run of the default branch: VALYSTRUM_BRANCH must equal VALYSTRUM_DEFAULT_BRANCH
+#   VALYSTRUM_BRANCH       the branch this run built
+#   VALYSTRUM_DEFAULT_BRANCH  the repository's default branch (default: read from the clone's origin)
+#   VALYSTRUM_SEQUENCE     a number that only grows with each new CI run of the repository (the platform's run or build
+#                          number). With VALYSTRUM_COMPLETE, Valystrum orders the source's uploads by it (else by the
+#                          commit's time) and ignores one from an older run that finishes last
+#   VALYSTRUM_REPOSITORY_PROVIDER
+#   VALYSTRUM_REPOSITORY_ID  both or neither, and only when VALYSTRUM_SOURCE is the repository: where it is hosted
+#                          (github, gitlab, bitbucket or azure-devops) and that host's own id for it. Valystrum files the
+#                          upload under that host's record of the repository, which the id confirms and never renames;
+#                          an older Valystrum ignores them
+#   VALYSTRUM_ANNOTATIONS plain (default), or azure for Azure Pipelines log issues, variables and a build summary
 #   VALYSTRUM_OUT_DIR      where the outputs go (default: valystrum-reports): sbom.cdx.json, valystrum-sbom.env
 #                          (VALYSTRUM_COMPONENTS, VALYSTRUM_REMOVED) and summary.md
 #
-# Each generator is pinned to its newest release as of 2026-10-28, and so is everything it installs:
-#   npm     @cyclonedx/cyclonedx-npm and its whole tree from a lock file (npm ci), each package by its SHA-512
+# Each generator is pinned to its newest release as of 2026-12-06, and so is everything it installs:
+#   npm     @cyclonedx/cyclonedx-npm and its whole tree from a lock file (npm ci), each package by its SHA-512. It
+#           reads an npm, Yarn or pnpm project from the node_modules its install left, so install first
 #   python  cyclonedx-bom (cyclonedx-py) and its whole tree from a hashed requirements file (pip --require-hashes)
 #   go      cyclonedx-gomod: `go run module@version` builds from the module's own go.sum, every module checked against
 #           Go's checksum database (sum.golang.org)
@@ -34,8 +46,8 @@
 #           checksums (--strict-checksums)
 set -euo pipefail
 
-CDX_NPM_VERSION="6.0.1"
-CDX_PY_VERSION="7.6.0"
+CDX_NPM_VERSION="7.0.1"
+CDX_PY_VERSION="9.0.2"
 CDX_GOMOD_VERSION="1.12.0"
 CDX_MAVEN_VERSION="2.9.3"
 
@@ -46,9 +58,12 @@ SCAN_PATH="${VALYSTRUM_PATH:-.}"
 ECOSYSTEM="${VALYSTRUM_ECOSYSTEM:-auto}"
 ASSET="${VALYSTRUM_ASSET:-}"
 COMPLETE="${VALYSTRUM_COMPLETE:-false}"
+SEQUENCE="${VALYSTRUM_SEQUENCE:-}"
+case "$SEQUENCE" in '' | *[!0-9]*) SEQUENCE="" ;; esac
 ANNOTATIONS="${VALYSTRUM_ANNOTATIONS:-plain}"
 
 say_error() { if [ "$ANNOTATIONS" = "azure" ]; then echo "##vso[task.logissue type=error]$1"; else echo "ERROR: $1"; fi; }
+say_warning() { if [ "$ANNOTATIONS" = "azure" ]; then echo "##vso[task.logissue type=warning]$1"; else echo "WARNING: $1"; fi; }
 
 [ -n "$INGEST_URL" ] || { say_error "VALYSTRUM_INGEST_URL is empty: set it to https://app.valystrum.io/api/v1/<org>/sbom/ingest."; exit 1; }
 [ -n "$INGEST_SECRET" ] || { say_error "VALYSTRUM_SECRET is empty: the pipeline could not read the repository's CI secret (check its name, and that this run may read it)."; exit 1; }
@@ -74,7 +89,7 @@ if ! command -v jq >/dev/null 2>&1; then
     *) JQ_ASSET=""; JQ_SHA256="" ;;
   esac
   if [ -z "$JQ_ASSET" ] \
-    || ! curl -fsSL --retry 3 -o "$TMP_DIR/jq" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VERSION/$JQ_ASSET" \
+    || ! curl -fsSL --retry 3 --max-time 60 -o "$TMP_DIR/jq" "https://github.com/jqlang/jq/releases/download/jq-$JQ_VERSION/$JQ_ASSET" \
     || [ "$(openssl dgst -sha256 -r "$TMP_DIR/jq" | cut -d ' ' -f 1)" != "$JQ_SHA256" ]; then
     setup_failed "jq is not installed, and jq $JQ_VERSION could not be fetched and checked for this machine: install jq in the image."
   fi
@@ -97,35 +112,28 @@ cat > "$TOOLS/npm/package.json" <<'VALYSTRUM_NPM_PACKAGE'
   "description": "The CycloneDX npm generator the Valystrum SBOM integrations run, every package locked by version and hash.",
   "license": "Apache-2.0",
   "dependencies": {
-    "@cyclonedx/cyclonedx-npm": "6.0.1"
+    "@cyclonedx/cyclonedx-npm": "7.0.1"
   }
 }
 VALYSTRUM_NPM_PACKAGE
 cat > "$TOOLS/npm/package-lock.json" <<'VALYSTRUM_NPM_LOCK'
 {"name":"valystrum-cyclonedx-npm","lockfileVersion":3,"requires":true,"packages":{
-"":{"name":"valystrum-cyclonedx-npm","license":"Apache-2.0","dependencies":{"@cyclonedx/cyclonedx-npm":"6.0.1"}},
-"node_modules/@cyclonedx/cyclonedx-library":{"version":"10.3.0","resolved":"https://registry.npmjs.org/@cyclonedx/cyclonedx-library/-/cyclonedx-library-10.3.0.tgz","integrity":"sha512-RIT28sp1U0PCHaaeF3yNRwk6Jig/XJ8UsYAVOMYaHQ+0VVOvsjcp0PTWQFLUqJFF8XMud+Kdq6G+wtDAh+QJFA==","funding":[{"type":"individual","url":"https://owasp.org/donate/?reponame=www-project-cyclonedx&title=OWASP+CycloneDX"}],"license":"Apache-2.0","engines":{"node":">=20.18.0"},"peerDependencies":{}},
-"node_modules/@cyclonedx/cyclonedx-npm":{"version":"6.0.1","resolved":"https://registry.npmjs.org/@cyclonedx/cyclonedx-npm/-/cyclonedx-npm-6.0.1.tgz","integrity":"sha512-/aU3bBC6qP6cV/qQ5SfUSygE/+2hQhwgg6sJML31/gZ96NyMvIUuwdk637H4z+LS/NryRT2kjR2wtD0qBEVVHQ==","funding":[{"type":"individual","url":"https://owasp.org/donate/?reponame=www-project-cyclonedx&title=OWASP+CycloneDX"}],"license":"Apache-2.0","dependencies":{"@cyclonedx/cyclonedx-library":"^10.0.0","commander":"^14.0.0","normalize-package-data":"^7.0.0 || ^8.0.0","packageurl-js":"^2.0.1","spdx-expression-parse":"^3.0.1 || ^4.0.0","xmlbuilder2":"^3.0.2 || ^4.0.3"},"bin":{"cyclonedx-npm":"bin/cyclonedx-npm-cli.js"},"engines":{"node":">=20.18.0","npm":">=9"}},
-"node_modules/@oozcitak/dom":{"version":"2.0.2","resolved":"https://registry.npmjs.org/@oozcitak/dom/-/dom-2.0.2.tgz","integrity":"sha512-GjpKhkSYC3Mj4+lfwEyI1dqnsKTgwGy48ytZEhm4A/xnH/8z9M3ZVXKr/YGQi3uCLs1AEBS+x5T2JPiueEDW8w==","license":"MIT","dependencies":{"@oozcitak/infra":"^2.0.2","@oozcitak/url":"^3.0.0","@oozcitak/util":"^10.0.0"},"engines":{"node":">=20.0"}},
-"node_modules/@oozcitak/infra":{"version":"2.0.2","resolved":"https://registry.npmjs.org/@oozcitak/infra/-/infra-2.0.2.tgz","integrity":"sha512-2g+E7hoE2dgCz/APPOEK5s3rMhJvNxSMBrP+U+j1OWsIbtSpWxxlUjq1lU8RIsFJNYv7NMlnVsCuHcUzJW+8vA==","license":"MIT","dependencies":{"@oozcitak/util":"^10.0.0"},"engines":{"node":">=20.0"}},
-"node_modules/@oozcitak/url":{"version":"3.0.0","resolved":"https://registry.npmjs.org/@oozcitak/url/-/url-3.0.0.tgz","integrity":"sha512-ZKfET8Ak1wsLAiLWNfFkZc/BraDccuTJKR6svTYc7sVjbR+Iu0vtXdiDMY4o6jaFl5TW2TlS7jbLl4VovtAJWQ==","license":"MIT","dependencies":{"@oozcitak/infra":"^2.0.2","@oozcitak/util":"^10.0.0"},"engines":{"node":">=20.0"}},
-"node_modules/@oozcitak/util":{"version":"10.0.0","resolved":"https://registry.npmjs.org/@oozcitak/util/-/util-10.0.0.tgz","integrity":"sha512-hAX0pT/73190NLqBPPWSdBVGtbY6VOhWYK3qqHqtXQ1gK7kS2yz4+ivsN07hpJ6I3aeMtKP6J6npsEKOAzuTLA==","license":"MIT","engines":{"node":">=20.0"}},
-"node_modules/argparse":{"version":"2.0.1","resolved":"https://registry.npmjs.org/argparse/-/argparse-2.0.1.tgz","integrity":"sha512-8+9WqebbFzpX9OR+Wa6O29asIogeRMzcGtAINdpMHHyAg10f05aSFVBbcEqGf/PXw1EjAZ+q2/bEBg3DvurK3Q==","license":"Python-2.0"},
+"":{"name":"valystrum-cyclonedx-npm","license":"Apache-2.0","dependencies":{"@cyclonedx/cyclonedx-npm":"7.0.1"}},
+"node_modules/@cyclonedx/cyclonedx-library":{"version":"10.5.1","resolved":"https://registry.npmjs.org/@cyclonedx/cyclonedx-library/-/cyclonedx-library-10.5.1.tgz","integrity":"sha512-qI9SP3s0OmEaRdNbdcvwJ3POKXtKX8EJJdmUqhil2TrUNA3xN20Yc8sM73LcnzRHfiFcJVEY0WOmfNj9ZktesA==","funding":[{"type":"individual","url":"https://owasp.org/donate/?reponame=www-project-cyclonedx&title=OWASP+CycloneDX"}],"license":"Apache-2.0","engines":{"node":">=20.18.0"},"peerDependencies":{}},
+"node_modules/@cyclonedx/cyclonedx-npm":{"version":"7.0.1","resolved":"https://registry.npmjs.org/@cyclonedx/cyclonedx-npm/-/cyclonedx-npm-7.0.1.tgz","integrity":"sha512-ad9Txz9j8cDrdzlqnqiNEu3axHDy/pv3RjnuaYk4sXvtZdl0GMts3TnKOE9ktg+oDHQiYjrIeZgjxkaRDq1nuA==","funding":[{"type":"individual","url":"https://owasp.org/donate/?reponame=www-project-cyclonedx&title=OWASP+CycloneDX"}],"license":"Apache-2.0","dependencies":{"@cyclonedx/cyclonedx-library":"^10.4.0","commander":"^14.0.0","normalize-package-data":"^7.0.0 || ^8.0.0","packageurl-js":"^2.0.1","spdx-expression-parse":"^3.0.1 || ^4.0.0"},"bin":{"cyclonedx-npm":"bin/cyclonedx-npm-cli.js"},"engines":{"node":">=20.18.0","npm":">=9"}},
 "node_modules/commander":{"version":"14.0.3","resolved":"https://registry.npmjs.org/commander/-/commander-14.0.3.tgz","integrity":"sha512-H+y0Jo/T1RZ9qPP4Eh1pkcQcLRglraJaSLoyOtHxu6AapkjWVCy2Sit1QQ4x3Dng8qDlSsZEet7g5Pq06MvTgw==","license":"MIT","engines":{"node":">=20"}},
 "node_modules/hosted-git-info":{"version":"9.0.3","resolved":"https://registry.npmjs.org/hosted-git-info/-/hosted-git-info-9.0.3.tgz","integrity":"sha512-Hc+ghLoSt6QaYZUv0WBiIvmMDZuZZ7oaDvdH8MbfOO4lOsxdXLEvuC6ePoGs9H1X9oCLyq6+NVN0MKqD+ydxyg==","license":"ISC","dependencies":{"lru-cache":"^11.1.0"},"engines":{"node":"^20.17.0 || >=22.9.0"}},
-"node_modules/hosted-git-info/node_modules/lru-cache":{"version":"11.5.3","resolved":"https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.3.tgz","integrity":"sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg==","license":"BlueOak-1.0.0","engines":{"node":"20 || >=22"}},
-"node_modules/js-yaml":{"version":"4.3.2","resolved":"https://registry.npmjs.org/js-yaml/-/js-yaml-4.3.2.tgz","integrity":"sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==","funding":[{"type":"github","url":"https://github.com/sponsors/puzrin"},{"type":"github","url":"https://github.com/sponsors/nodeca"}],"license":"MIT","dependencies":{"argparse":"^2.0.1"},"bin":{"js-yaml":"bin/js-yaml.js"}},
+"node_modules/lru-cache":{"version":"11.5.4","resolved":"https://registry.npmjs.org/lru-cache/-/lru-cache-11.5.4.tgz","integrity":"sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw==","license":"BlueOak-1.0.0","engines":{"node":"20 || >=22"}},
 "node_modules/normalize-package-data":{"version":"8.0.0","resolved":"https://registry.npmjs.org/normalize-package-data/-/normalize-package-data-8.0.0.tgz","integrity":"sha512-RWk+PI433eESQ7ounYxIp67CYuVsS1uYSonX3kA6ps/3LWfjVQa/ptEg6Y3T6uAMq1mWpX9PQ+qx+QaHpsc7gQ==","license":"BSD-2-Clause","dependencies":{"hosted-git-info":"^9.0.0","semver":"^7.3.5","validate-npm-package-license":"^3.0.4"},"engines":{"node":"^20.17.0 || >=22.9.0"}},
 "node_modules/packageurl-js":{"version":"2.0.1","resolved":"https://registry.npmjs.org/packageurl-js/-/packageurl-js-2.0.1.tgz","integrity":"sha512-N5ixXjzTy4QDQH0Q9YFjqIWd6zH6936Djpl2m9QNFmDv5Fum8q8BjkpAcHNMzOFE0IwQrFhJWex3AN6kS0OSwg==","license":"MIT"},
-"node_modules/semver":{"version":"7.8.5","resolved":"https://registry.npmjs.org/semver/-/semver-7.8.5.tgz","integrity":"sha512-Y7/KDsb8LjooZpwaqGyulO6DQlksgCncchHGk+sZIY4SBvUocMBEFH5Ur1fI4dV+Jvl0w6cjvucaIi40puRioA==","license":"ISC","bin":{"semver":"bin/semver.js"},"engines":{"node":">=10"}},
+"node_modules/semver":{"version":"7.8.6","resolved":"https://registry.npmjs.org/semver/-/semver-7.8.6.tgz","integrity":"sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==","license":"ISC","bin":{"semver":"bin/semver.js"},"engines":{"node":">=10"}},
 "node_modules/spdx-correct":{"version":"3.2.0","resolved":"https://registry.npmjs.org/spdx-correct/-/spdx-correct-3.2.0.tgz","integrity":"sha512-kN9dJbvnySHULIluDHy32WHRUu3Og7B9sbY7tsFLctQkIqnMh3hErYgdMjTYuqmcXX+lK5T1lnUt3G7zNswmZA==","license":"Apache-2.0","dependencies":{"spdx-expression-parse":"^3.0.0","spdx-license-ids":"^3.0.0"}},
 "node_modules/spdx-correct/node_modules/spdx-expression-parse":{"version":"3.0.1","resolved":"https://registry.npmjs.org/spdx-expression-parse/-/spdx-expression-parse-3.0.1.tgz","integrity":"sha512-cbqHunsQWnJNE6KhVSMsMeH5H/L9EpymbzqTQ3uLwNCLZ1Q481oWaofqH7nO6V07xlXwY6PhQdQ2IedWx/ZK4Q==","license":"MIT","dependencies":{"spdx-exceptions":"^2.1.0","spdx-license-ids":"^3.0.0"}},
 "node_modules/spdx-exceptions":{"version":"2.5.0","resolved":"https://registry.npmjs.org/spdx-exceptions/-/spdx-exceptions-2.5.0.tgz","integrity":"sha512-PiU42r+xO4UbUS1buo3LPJkjlO7430Xn5SVAhdpzzsPHsjbYVflnnFdATgabnLude+Cqu25p6N+g2lw/PFsa4w==","license":"CC-BY-3.0"},
 "node_modules/spdx-expression-parse":{"version":"4.0.0","resolved":"https://registry.npmjs.org/spdx-expression-parse/-/spdx-expression-parse-4.0.0.tgz","integrity":"sha512-Clya5JIij/7C6bRR22+tnGXbc4VKlibKSVj2iHvVeX5iMW7s1SIQlqu699JkODJJIhh/pUu8L0/VLh8xflD+LQ==","license":"MIT","dependencies":{"spdx-exceptions":"^2.1.0","spdx-license-ids":"^3.0.0"}},
 "node_modules/spdx-license-ids":{"version":"3.0.24","resolved":"https://registry.npmjs.org/spdx-license-ids/-/spdx-license-ids-3.0.24.tgz","integrity":"sha512-cLS9TtWkIQFyLkJ3/5aFQAOHOSKTlOs/7WDut/XPSdjom1fJhUdkepeJAKXa9Y05+FabHd0sti+Et559vDtkpQ==","license":"CC0-1.0"},
 "node_modules/validate-npm-package-license":{"version":"3.0.4","resolved":"https://registry.npmjs.org/validate-npm-package-license/-/validate-npm-package-license-3.0.4.tgz","integrity":"sha512-DpKm2Ui/xN7/HQKCtpZxoRWBhZ9Z0kqtygG8XCgNQ8ZlDnxuQmWhj566j8fN4Cu3/JmbhsDo7fcAJq4s9h27Ew==","license":"Apache-2.0","dependencies":{"spdx-correct":"^3.0.0","spdx-expression-parse":"^3.0.0"}},
-"node_modules/validate-npm-package-license/node_modules/spdx-expression-parse":{"version":"3.0.1","resolved":"https://registry.npmjs.org/spdx-expression-parse/-/spdx-expression-parse-3.0.1.tgz","integrity":"sha512-cbqHunsQWnJNE6KhVSMsMeH5H/L9EpymbzqTQ3uLwNCLZ1Q481oWaofqH7nO6V07xlXwY6PhQdQ2IedWx/ZK4Q==","license":"MIT","dependencies":{"spdx-exceptions":"^2.1.0","spdx-license-ids":"^3.0.0"}},
-"node_modules/xmlbuilder2":{"version":"4.0.3","resolved":"https://registry.npmjs.org/xmlbuilder2/-/xmlbuilder2-4.0.3.tgz","integrity":"sha512-bx8Q1STctnNaaDymWnkfQLKofs0mGNN7rLLapJlGuV3VlvegD7Ls4ggMjE3aUSWItCCzU0PEv45lI87iSigiCA==","license":"MIT","dependencies":{"@oozcitak/dom":"^2.0.2","@oozcitak/infra":"^2.0.2","@oozcitak/util":"^10.0.0","js-yaml":"^4.1.1"},"engines":{"node":">=20.0"}}
+"node_modules/validate-npm-package-license/node_modules/spdx-expression-parse":{"version":"3.0.1","resolved":"https://registry.npmjs.org/spdx-expression-parse/-/spdx-expression-parse-3.0.1.tgz","integrity":"sha512-cbqHunsQWnJNE6KhVSMsMeH5H/L9EpymbzqTQ3uLwNCLZ1Q481oWaofqH7nO6V07xlXwY6PhQdQ2IedWx/ZK4Q==","license":"MIT","dependencies":{"spdx-exceptions":"^2.1.0","spdx-license-ids":"^3.0.0"}}
 }}
 VALYSTRUM_NPM_LOCK
 cat > "$TOOLS/cyclonedx-bom.txt" <<'VALYSTRUM_PY_LOCK'
@@ -158,22 +166,24 @@ chardet==7.7.0 ; python_full_version >= '3.10' \
     --hash=sha256:ddedfb252d05c86c2d6e9a3090f8bd574876bbd39679e7c588ed57d21595c097 \
     --hash=sha256:f8783b6e24a044ed9b53aa130ffafac4286aaf4a953f7843a3c1a261d7c77971 \
     --hash=sha256:feb66c96264e3e6a9ff0c7318ce0028800b6c18ad07c8000d2404a108d1ef767
-cyclonedx-bom==7.6.0 \
-    --hash=sha256:4db70eb524e859317c645bbe927347e18bdd3cfa31906b1e482b4b936f8c36ef
-cyclonedx-python-lib==11.12.0 \
-    --hash=sha256:0e807521a921a5c3cb8ce1153f8a61d29eedfe76a46aac2796b7c6b573391a54
+cyclonedx-bom==9.0.2 \
+    --hash=sha256:80db0bba11a2dcfdabd7383e374ad3b0aab9d359bb107ff12dd0e8da85bd2398
+cyclonedx-python-lib==11.14.0 \
+    --hash=sha256:c0ead422aba6888b749fa167e05fb08914d08eca54e68790099efd68637263f6
 defusedxml==0.7.1 \
     --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
 fqdn==1.6.0 \
     --hash=sha256:6c793c312ccfa29981e1135b3ef5e1277ebe639731a6b0f7350d90e96e63f0b4
-idna==3.20 \
+idna==3.20 ; python_full_version < '3.10' \
     --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
+idna==3.21 ; python_full_version >= '3.10' \
+    --hash=sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7
 isoduration==20.11.0 \
     --hash=sha256:b2904c2a4228c3d44f409c8ae8e2370eb21a26f7ac2ec5446df141dde3452042
 jsonpointer==3.0.0 ; python_full_version < '3.10' \
     --hash=sha256:13e088adc14fca8b6aa8177c044e12701e6ad4b28ff10e65f2267a90109c9942
-jsonpointer==3.6 ; python_full_version >= '3.10' \
-    --hash=sha256:a45c858f8a9e171f6b3790ed9446c9382782f6c4cb4589176813c5a553f4cfcd
+jsonpointer==3.12 ; python_full_version >= '3.10' \
+    --hash=sha256:89f391335ee2719ae72149e1bf30a4d4c7c5d92f15a3f53faa8d20cc7c6c7f19
 jsonschema==4.25.1 ; python_full_version < '3.10' \
     --hash=sha256:3fba0169e345c7175110351d456342c364814cfcf3b964ba4587f22915230a63
 jsonschema==4.26.0 ; python_full_version >= '3.10' \
@@ -184,72 +194,76 @@ lark==1.3.1 \
     --hash=sha256:c629b661023a014c37da873b4ff58a817398d12635d3bbb2c5a03be7fe5d1e12
 license-expression==30.4.4 \
     --hash=sha256:421788fdcadb41f049d2dc934ce666626265aeccefddd25e162a26f23bcbf8a4
-lxml==6.1.3 \
-    --hash=sha256:0f17d83c48ee9dfd96abae3ac3e2108c76d2fc86ce96355e37b8da9f7f4ecc08 \
-    --hash=sha256:16148acd77ed1d8836a56db883af2f5eed720f9723088110b16a0d08582130a6 \
-    --hash=sha256:170773d8a3cdc76259065523ddd978c44f9806e28605f08812e8f86783e44ac6 \
-    --hash=sha256:207dfc3d47cf0e575e643bbc140dacc8863b39abaa1e5307cd64c7f2365b8a12 \
-    --hash=sha256:2221e88679d1351e9a40aaee54bc65679b9795bbd0160bc3d5e36b163344eb75 \
-    --hash=sha256:28a23fefdb345b2d4d0ff2860571b5ff9a89a28b6a120f720e8fb0324d346626 \
-    --hash=sha256:2cae5d5c90a62d9139c512a0cb1aad1d182b022b5740daea2617eb5bf7fc658e \
-    --hash=sha256:2e01125896585139453cab8cb235893644d8815d7509520da95ae3ee8d1c1f79 \
-    --hash=sha256:2f5b2a2b9811b853b39bfa41367c6d78747b8e3e80e07fc5a24aae295c1a4d7d \
-    --hash=sha256:302f72413251c03f671e063c9414bed5dc8c927069e5abb69245521e51a4e81b \
-    --hash=sha256:379f8a75cf6eb7eef0af074b55f49ab73b868388a98de14646abcdfa4564bb11 \
-    --hash=sha256:38fc4e4e4e084e0bd491949482527d406788045c546d4f8789e93fc527b91385 \
-    --hash=sha256:40983eabefd13da003e68170928c7acc011f0d095eefce5871a3c71c9385fb9a \
-    --hash=sha256:41e2d428110b408e963b6fb18f9bbf1f5c027b56bd4b498d54556476c0aeb1c3 \
-    --hash=sha256:49fbc2682a9306135b7ec49e93f97f9c26689b9b7f96ed2742d8d6497e994d13 \
-    --hash=sha256:4a579dfb9c835f8ab47f4b8ed33440cbc75b806b73297208e6ec2a33e903740b \
-    --hash=sha256:4e11e885e0704be185867fcf71b904d8f65d7d6877bc121f69870b0d0479ba7b \
-    --hash=sha256:527195c188d7d0af748cd48d220ab8cdc5cb99be3d49ac4d9be7324d8abf9bc0 \
-    --hash=sha256:545ccc14fb05485f48b4439ec35beb16d5b5280eb6c81c658bd4707a2a119414 \
-    --hash=sha256:5cffe18571ccc51d742cd08cbb3f8b756de9311d18c7ea98f5d92f37b8fb60c2 \
-    --hash=sha256:5d582042c69857c364e8153de6e18e0da9b7b515a6a8113caf69a6ec8e0520f2 \
-    --hash=sha256:61116cec57ed69aebc70f37a545eec095339bb829efbdabcfb97c51e9536e158 \
-    --hash=sha256:611a51e61c92f62345a50b0035df6fc0d678f9299f33728826d831598862f59d \
-    --hash=sha256:6374e9e382e5a98c9c5e66d41b357b470da1c54bce30f17f9dc4bcc58436cc1c \
-    --hash=sha256:69cafd61aea04ebb3502c93c2aaa568b12931ca0802231e0b5de76bf8b6e74bd \
-    --hash=sha256:73fc05988ed20809450474ba760a87c8ad4e455fc09783c02195e56ec634b41a \
-    --hash=sha256:773062aec2f2e56b2b22d37054123f0de8a22a4688a0c3376c3fe42685f975cf \
-    --hash=sha256:83e3a51e7933db700a0da0db31849db3a24022d9970da9bb73001e1d0326fd92 \
-    --hash=sha256:8db38ff3fb7aee7d6a82ae4da2eef1178656fe1216841fbd24870062a9d60473 \
-    --hash=sha256:909f4e927bb051f7740d6367285fc60cdcfdaf0258c2dba4ff5ba7eadadc250c \
-    --hash=sha256:90f709b9accab6b2e4d14f5c8718203877a0486bcb3afd74d8b539ecd1e961d4 \
-    --hash=sha256:a1932d7ce78a561367512c594fe66eac2b2ec9b9264cfd9b5f950622f4a116e2 \
-    --hash=sha256:a7eb78ba28b187e1e9203a55c60fcf70df2d22cb205fe6d51b9383d6097419f0 \
-    --hash=sha256:aa9fd1ee2a5dacfc41039ed49ffeeacfa75bafbd255b69f3b578e11897a0e623 \
-    --hash=sha256:b37772102d44bb6628186accca3a121b1fa3a6b3d97518a8c29a5229ca4c0d0a \
-    --hash=sha256:b477912f42c5c33405a10c759d22f80cf5af043ae02d95b9d8e5e5bc555739ed \
-    --hash=sha256:c00e26288784460885fe76e4d4b293573e0f791f52e6d60e27b42edf005922eb \
-    --hash=sha256:c34ca1dc41bd86d9ff830d5bdf4e4a752bba6c54f7d2707027ce0eabd36084c9 \
-    --hash=sha256:c55e71a9b1db1f107efb60da49c093689b74c5c31a708e5379e2fd9439d4fbb5 \
-    --hash=sha256:c59e4265608da6a041f54646ecc0c9ecdbb19aaf14c4c684bb6c2114998cc415 \
-    --hash=sha256:c6c0c13128a32eb04a51357e56a094e13aa8e6d3d1884de2e9ae923f6915e1a8 \
-    --hash=sha256:cad7617727a96d189bd6f979d0fadf765198c7934e85f4edaba9bf3ad919a300 \
-    --hash=sha256:d85dfab42dd672f87a7f76e9de7172962aee69fa12044f0d6e1a23cbd53fb80e \
-    --hash=sha256:d9a0d12846d6ce434fb3857918eef4315ec9b4769deb020c75828798614bfcfd \
-    --hash=sha256:d9b3e7d71bf6acff341233417abbdface29c647e3113892d9aaedc02eb4aa2bc \
-    --hash=sha256:da707f14ea3c35ee463d50acd596d6488e4b2b4ae7cf77a5bf93f55c023d63e8 \
-    --hash=sha256:e99e09ab7741f1281e2677f4c0058c7f5267d182530b09c87e4f6aa26adf3887 \
-    --hash=sha256:ea2c01cdb16dc12156e455007c406dfaaece0c89aa4ba0e3b47586779f951d41 \
-    --hash=sha256:f6449672f9c93316deb5e2839e18931f468670e44d5bd9b1301a5a9655d45c07 \
-    --hash=sha256:f683dc6300317700025e41d89a43e0276692ded16113a3c43eab704d605c58e5 \
-    --hash=sha256:f6b9d2aad499c769ee8287609ab0e6de99d8bcea99c6e6c2e64945259fd52fb2 \
-    --hash=sha256:fbfb70ba01355251faf6b293171df49f73a88a1b6494db109ffea85442574458 \
-    --hash=sha256:ff88a92cafde90888511242d1c54afcc1a8adbb6dc0a88fa7f87e29e92400d4a
+lxml==6.2.1 \
+    --hash=sha256:03208ce61adece89b583a81e2ad3b87d8b3df6a716452bdbac7fb14281d16295 \
+    --hash=sha256:0871dd64bfd2e230a8ed6d05edcd94add024f8449f973a19dfec53708917ffc8 \
+    --hash=sha256:0af444aa07ae84395a931dbc4f4ce65134817c1ac4f6cd4e3a5c0dcfabf0569f \
+    --hash=sha256:0d725e3aa2aaf3bf6c36f786302ab8f725a99892bf3758c33144aa8ca8179452 \
+    --hash=sha256:0df3007f0d63a4aa7c410d215e5e28dfa48bd870fa6e5f60aa54203d83baec64 \
+    --hash=sha256:1066024299ea5c65824f9e6f415e229fe499711fe09f8684c7471947f1f5edf5 \
+    --hash=sha256:10c5c98bba778d71dcf46eea53cb1ea82a76dbf59b7a35025cf7aa5101d74d22 \
+    --hash=sha256:140fe591f64236a56d043f6fb890827e997d437a5be2aa75492b29640ef26c13 \
+    --hash=sha256:1837d95673d2d5dffef4319cc83cc51afe894112bd71b3ca0f7a6ad161fccf28 \
+    --hash=sha256:1bd7b07157545941773780dbf29556fa6ff6fb09c84fcf3338e3398c6a8c4e50 \
+    --hash=sha256:25df14fba2cf67c6ad94f28397d95dcebbba2ff9bfef616eac5b297db322901e \
+    --hash=sha256:2a0a0245e2a4afad02a9d9bbbadf9ddba50576b179f046ead365fa3a626fa86c \
+    --hash=sha256:2a111450235b6519cb0e27c1d2507f048b607a32c4eb5fd2861094c63e9c21d4 \
+    --hash=sha256:2f42f649a9d5939a73f2a09da4fce97f18f4017a7c54e07f14dcda3e710550a8 \
+    --hash=sha256:31bd91572943de084867b410b172555ffce8e172805c61634164e8d643a142f3 \
+    --hash=sha256:3765d7458a65d249fc3799c0e9ec6851eb4b22f0b1b95fece7e0164d4bb0b57c \
+    --hash=sha256:3a7e247ea1de4ee823899ed22bc9d3b773f85db0ba824be673faee1edaa09ad7 \
+    --hash=sha256:3d03622ea2a1a846fe8edda5514f6a408a11d19185e4cedd9c1e926d1b8f1fb3 \
+    --hash=sha256:4322c4f858cca5a0ab6c4783e41261ff95513aae0b04b99e51352a0ad514a8d5 \
+    --hash=sha256:49b484440345a03929ff16bf58792e827d418c0b78131ac63e4319986e4f3d0f \
+    --hash=sha256:4c2db5b402c8ac19db5531ba1053d12fedfb71d9f4601494447cb12033518dd4 \
+    --hash=sha256:4e18c0daa99213edfac9be2275ed6fad4cc47a4da71a4d1dc243b45b0fa1645a \
+    --hash=sha256:50a3083b1dd332b6b51a5cbd387761c2bebcb99636fce793492743b92d3fea6d \
+    --hash=sha256:585fc40de519e0c54dc0cb6f187cbfe73668b81bd1c9a42e7210437b6bb4fe7e \
+    --hash=sha256:669ca70d038a5a1b0733b69ec19b8fc6b56e349ae1565d0ece59aedc1b8200e9 \
+    --hash=sha256:6a9a6a7d82b926137bc4b489ebf5eeebef70e62ea26dd4d42e2198febc5d43c1 \
+    --hash=sha256:733a303e951317f7219a790ee840b5dc944113ebc099712fb4ca8a1205c66c08 \
+    --hash=sha256:735564c383517655a51d758f4159667e9d678881f9619c6f22714f43bc42630e \
+    --hash=sha256:81307344fdc473cb0755f9162dde016dee27eb33de29066b87c35a2c4b6cc169 \
+    --hash=sha256:85566b38fbf969f686bb8fe8dcc8be6f6d5287a6a4a76d130c14f3d09684b00a \
+    --hash=sha256:8acd2a7e7649a44d400e3f308b0f83ad7fe1091b1a7f49df13029f1642587649 \
+    --hash=sha256:8c0873f0543b8cde20e1cf53e9396a528c4fa4a07d4d8e458ccf58a01ee314ed \
+    --hash=sha256:8d809a4762cc02059fa7917c7e79bb97fba54dc4d81df647e1d49594cdba4807 \
+    --hash=sha256:97fa2bbb5d6da0328202e72fce17d55e5839011114ba8e74527145bc3589a32f \
+    --hash=sha256:9f4fe2fb17a8b30475501a6aa42857c6501127d3ff8c74b7d8b20708e6f973ba \
+    --hash=sha256:a4dff2e270518edae5c4a3b4acd1fa02e09a4a74e747673b6979461b8638291c \
+    --hash=sha256:b77bcae0f399a28c6ef2cf5bda7392270a72837a7b77ad21c1f81cca39b78044 \
+    --hash=sha256:b9f181f15e04b7e06730c87d437a0b97fbc38d11c46ccf38fdf29af5185bdc7b \
+    --hash=sha256:bb33394557b99eba5fad3e327d72dbd8bc9d642deb1bdeab8d430d0b84dc1100 \
+    --hash=sha256:bbb934a26067b82a2561bd50919813b1f33d0541131a993c22e70e4a3bda8ae5 \
+    --hash=sha256:c7b10c78d8f10aea4d2828c07422dbae34a9be1c1c9b232038aeded90c6ab576 \
+    --hash=sha256:cd9523246b15ecc0319a0ee469d23ead2d399117532701e266fb1c9ae9badad8 \
+    --hash=sha256:d138fcd99e6458084523578b59e98cf290a9b9ad64799303f37ffdadaa33d1b1 \
+    --hash=sha256:d1d84cc7a5a8cf59fb0b5de054802e505ccf7b2d2b4c5a0b218511560fcf42fa \
+    --hash=sha256:dbddc40890ba9aa021709f81f74ece3af741cdcc49c2e385822c455695ad37d8 \
+    --hash=sha256:de96dab65e791fbd271c937ef5d007dc8993e9c777d693a23bbefc803514ca84 \
+    --hash=sha256:e00bf11565ee75e55d552e80bb59b9691bdaa91f7b9bf8d5bec2c41910c286bc \
+    --hash=sha256:e33325b87fb08ca9b5b0da27dd086d2874b80b7e9d9d44e4d6a9dda9767102fd \
+    --hash=sha256:e4f933b8cd9364790f72a2492e67d3b72eb41ec551d2833ba08b3d6473b28f71 \
+    --hash=sha256:f09e0e2d1f77f928e537c223e33c8020345a226aaac85aa7e99ab033d17e0477 \
+    --hash=sha256:f67d978fb1e02dc9d586f54f794bed0fa1ab8951918670aa19b270102f635f88 \
+    --hash=sha256:f8d64847129da7c488e481ce969a6e88d426bc4f882f74ca5daf7231ad3a4813 \
+    --hash=sha256:fd0dd865b5c1614a3944cda0aa250e095c75062c31a7c29b6ddbab010809e63c
 packageurl-python==0.17.6 \
     --hash=sha256:31a85c2717bc41dd818f3c62908685ff9eebcb68588213745b14a6ee9e7df7c9
-packaging==26.3 \
+packaging==26.3 ; python_full_version < '3.10' \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
+packaging==26.4 ; python_full_version >= '3.10' \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
 pip-requirements-parser==32.0.1 \
     --hash=sha256:4659bc2a667783e7a15d190f6fccf8b2486685b6dba4c19c3876314769c57526
-py-serializable==2.1.0 \
-    --hash=sha256:b56d5d686b5a03ba4f4db5e769dc32336e142fc3bd4d68a8c25579ebb0a67304
+py-serializable==2.2.0 \
+    --hash=sha256:2cce775abc5aac12115f9ff572a145c7276d04a770090334bd4e51ed9c782415
 pyparsing==3.3.3 \
     --hash=sha256:ece8c00a69cf01b45d0b1dedabb469c90d8caf996d4fda40f147627a122849a4
-python-dateutil==3.0.0 \
+python-dateutil==3.0.0 ; python_full_version < '3.11' \
     --hash=sha256:3c79630202e4152c6add678446984236efe4f57e84d8e892aab0637bab82e9fd
+python-dateutil==4.0.0 ; python_full_version >= '3.11' \
+    --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c
 referencing==0.36.2 ; python_full_version < '3.10' \
     --hash=sha256:e8699adbbf8b5c7de96d8ffa0eb5c158b3beafce084968e2ea8bb08c6794dcd0
 referencing==0.37.0 ; python_full_version >= '3.10' \
@@ -405,16 +419,30 @@ want() {
   case " $ECOSYSTEM " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-if want npm && [ -f package-lock.json ]; then
-  echo "CycloneDX: npm (@cyclonedx/cyclonedx-npm $CDX_NPM_VERSION)"
-  # From its lock file: every package at its locked version and SHA-512, nothing resolved, fetched through the
-  # project's own npm registry (a mirror included).
+# npm's own lock file, or Yarn's or pnpm's: the generator reads the tree the project's install left in node_modules,
+# so without a package-lock.json that tree is all there is to read (Yarn Plug'n'Play leaves none).
+NPM_LOCK=""
+for f in package-lock.json yarn.lock pnpm-lock.yaml; do if [ -f "$f" ]; then NPM_LOCK="$f"; break; fi; done
+if want npm && [ -n "$NPM_LOCK" ]; then
+  if [ "$NPM_LOCK" != "package-lock.json" ] && [ ! -d node_modules ]; then
+    setup_failed "$NPM_LOCK is here but node_modules is not: install the dependencies with Yarn or pnpm before this step. Yarn Plug'n'Play installs none: set nodeLinker: node-modules for this run."
+  fi
+  # npm ls reads a workspace from package.json's "workspaces" (npm's and Yarn's), never from pnpm-workspace.yaml.
+  if [ "$NPM_LOCK" = "pnpm-lock.yaml" ] && [ -f pnpm-workspace.yaml ]; then
+    say_warning "pnpm-workspace.yaml is here: the SBOM lists the root package's dependencies only, not those of the workspace's other packages."
+  fi
+  echo "CycloneDX: npm ($NPM_LOCK, @cyclonedx/cyclonedx-npm $CDX_NPM_VERSION)"
+  # The generator from its own lock file: every package at its locked version and SHA-512, nothing resolved, fetched
+  # through the project's own npm registry (a mirror included).
   REGISTRY="$(npm config get registry)"
   (cd "$TOOLS/npm" && npm ci --silent --ignore-scripts --no-audit --no-fund --registry "$REGISTRY")
-  # cyclonedx-npm walks the INSTALLED tree, not just the lockfile: the pipeline must run `npm ci` first.
+  # cyclonedx-npm walks the INSTALLED tree, not just the lockfile: the pipeline must install first (npm ci, or
+  # Yarn's or pnpm's install).
   # --ignore-npm-errors: `npm ls` exits non-zero on extraneous/invalid packages (optional native deps, peer
-  # mismatches). Those are still real installed components, so report them instead of failing.
-  "$TOOLS/npm/node_modules/.bin/cyclonedx-npm" --ignore-npm-errors --output-format JSON --output-file "$BOM_DIR/npm.cdx.json"
+  # mismatches, and a pnpm tree, whose linked packages it finds without their devDependencies). Those are still
+  # real installed components, so report them instead of failing.
+  # --flatten-components: every package at the top level, not nested under the package that holds it.
+  "$TOOLS/npm/node_modules/.bin/cyclonedx-npm" --ignore-npm-errors --flatten-components --output-format JSON --output-file "$BOM_DIR/npm.cdx.json"
 fi
 
 if want python; then
@@ -435,8 +463,9 @@ fi
 
 if want go && [ -f go.mod ]; then
   echo "CycloneDX: go (cyclonedx-gomod $CDX_GOMOD_VERSION)"
+  # -licenses: each module's licence, read from its source; without it every Go component arrives with none.
   go run "github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v$CDX_GOMOD_VERSION" \
-    mod -json -output "$BOM_DIR/go.cdx.json" .
+    mod -json -licenses -output "$BOM_DIR/go.cdx.json" .
 fi
 
 if want maven && [ -f pom.xml ]; then
@@ -449,7 +478,7 @@ fi
 shopt -s nullglob
 BOMS=("$BOM_DIR"/*.cdx.json)
 if [ "${#BOMS[@]}" -eq 0 ]; then
-  setup_failed "No supported manifest found under '$SCAN_PATH'. Supported: package-lock.json (npm), requirements.txt / poetry.lock / Pipfile.lock (python), go.mod (go), pom.xml (maven)."
+  setup_failed "No supported manifest found under '$SCAN_PATH'. Supported: package-lock.json, yarn.lock or pnpm-lock.yaml (npm), requirements.txt / poetry.lock / Pipfile.lock (python), go.mod (go), pom.xml (maven)."
 fi
 
 SBOM="$OUT_DIR/sbom.cdx.json"
@@ -457,11 +486,13 @@ if [ "${#BOMS[@]}" -eq 1 ]; then
   cp "${BOMS[0]}" "$SBOM"
 else
   # A components-only merge (deduplicated by purl): the ingest reads name, version, purl and licences, nothing else.
-  jq -s '{
+  # A component nested under another is read too, and lifted to the top level.
+  jq -s 'def flat: .[]? | (del(.components), ((.components // []) | flat));
+  {
     bomFormat: "CycloneDX",
     specVersion: (.[0].specVersion // "1.5"),
     version: 1,
-    components: (map(.components // []) | add
+    components: (map([(.components // []) | flat]) | add
                  | unique_by(.purl // (.name + "@" + .version)))
   }' "${BOMS[@]}" > "$SBOM"
 fi
@@ -475,8 +506,35 @@ fi
 # ── Upload ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 PAYLOAD="$TMP_DIR/valystrum-sbom-payload.json"
 RESPONSE="$TMP_DIR/valystrum-sbom-response.json"
+# A complete bill carries where its run stands, so Valystrum ignores one from an older run that finishes last: the
+# run's sequence, and the commit's time (Valystrum counts a time past its clock as now).
+COMMITTED_AT="$(git show -s --format=%cI HEAD 2>/dev/null || true)"
+# And its branch beside the default branch: only a run of the default branch removes components (another branch's bill
+# is not the source's).
+BRANCH="${VALYSTRUM_BRANCH:-}"
+DEFAULT_BRANCH="${VALYSTRUM_DEFAULT_BRANCH:-}"
+if [ -z "$DEFAULT_BRANCH" ]; then
+  DEFAULT_BRANCH="$(git symbolic-ref --short -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+  DEFAULT_BRANCH="${DEFAULT_BRANCH#origin/}"
+fi
+if [ -z "$DEFAULT_BRANCH" ]; then
+  DEFAULT_BRANCH="$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("^refs/heads/", "", $2); print $2; exit }' || true)"
+fi
+if [ "$COMPLETE" = "true" ] && { [ -z "$BRANCH" ] || [ -z "$DEFAULT_BRANCH" ]; }; then
+  echo "The branch (VALYSTRUM_BRANCH) or the default branch (VALYSTRUM_DEFAULT_BRANCH) is unknown: Valystrum adds these components and removes none."
+fi
 jq -c --arg source "$SOURCE" --arg asset "$ASSET" --arg complete "$COMPLETE" \
-  '{source: $source, sbom: .} + (if $asset == "" then {} else {assetRef: $asset} end) + (if $complete == "true" then {complete: true} else {} end)' \
+  --arg committedAt "$COMMITTED_AT" --argjson sequence "${SEQUENCE:-null}" \
+  --arg branch "$BRANCH" --arg defaultBranch "$DEFAULT_BRANCH" \
+  '{source: $source, sbom: .} + (if $asset == "" then {} else {assetRef: $asset} end)
+   + (if $complete == "true" then {complete: true}
+        + (if $sequence == null then {} else {sequence: $sequence} end)
+        + (if $committedAt == "" then {} else {committedAt: $committedAt} end)
+        + (if $branch == "" then {} else {branch: $branch} end)
+        + (if $defaultBranch == "" then {} else {defaultBranch: $defaultBranch} end)
+      else {} end)
+   + ($ENV | if (.VALYSTRUM_REPOSITORY_PROVIDER // "") == "" or (.VALYSTRUM_REPOSITORY_ID // "") == "" then {}
+      else {repositoryProvider: .VALYSTRUM_REPOSITORY_PROVIDER, repositoryId: .VALYSTRUM_REPOSITORY_ID} end)' \
   "$SBOM" > "$PAYLOAD"
 
 # Stamped HMAC-SHA256: the digest covers "<unix seconds>.<body>",
@@ -490,7 +548,7 @@ for ATTEMPT in 1 2 3 4; do
   : > "$RESPONSE"  # curl leaves -o untouched when nothing answers: no earlier attempt's body in the error
   T=$(date +%s)
   SIGNATURE=$( { printf '%s.' "$T"; cat "$PAYLOAD"; } | openssl dgst -sha256 -hmac "$INGEST_SECRET" | awk '{print $NF}')
-  CODE=$(curl -sS \
+  CODE=$(curl -sS --max-time 120 --connect-timeout 10 \
     -o "$RESPONSE" -w '%{http_code}' \
     -X POST "$INGEST_URL" \
     -H 'content-type: application/json' \
@@ -502,11 +560,13 @@ for ATTEMPT in 1 2 3 4; do
 done
 
 if [ "$CODE" != "201" ] && [ "$CODE" != "200" ]; then
-  setup_failed "Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null)"
+  setup_failed "Valystrum ingest failed (HTTP $CODE): $(head -c 500 "$RESPONSE" 2>/dev/null | LC_ALL=C tr -c '[:print:]' '?' | sed 's/##/#%23/g; s/::/:%3A/g')"
 fi
 
 INGESTED=$(jq -r '.data.ingested // 0' "$RESPONSE")
 REMOVED=$(jq -r '.data.removed // 0' "$RESPONSE")
+SKIPPED=$(jq -j '.data.skipped // empty' "$RESPONSE" | LC_ALL=C tr -c '[:print:]' '?' | sed 's/##/#%23/g; s/::/:%3A/g')
+if [ -n "$SKIPPED" ]; then echo "Valystrum: $SKIPPED"; fi
 printf 'VALYSTRUM_COMPONENTS=%s\nVALYSTRUM_REMOVED=%s\n' "$INGESTED" "$REMOVED" > "$OUT_DIR/valystrum-sbom.env"
 # shellcheck disable=SC2016  # Markdown backticks, not a command
 printf '### Valystrum SBOM\n\nIngested **%s** components as source `%s`; removed **%s** the SBOM no longer lists.\n' "$INGESTED" "$SOURCE" "$REMOVED" > "$SUMMARY"
